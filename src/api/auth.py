@@ -21,6 +21,7 @@ from sqlmodel import Session, select
 from api.jwt import bearer_scheme, get_current_user
 from db.models import ApiKey, User
 from db.service import get_session
+from utils import config
 from utils.logger import get_logger
 
 logger = get_logger()
@@ -116,29 +117,46 @@ def _touch(session: Session, api_key: ApiKey, now: datetime) -> None:
         session.refresh(api_key)
 
 
-# Headers a reverse proxy sets with the original client address, most specific
-# first (Cloudflare, then nginx). Only honored when the direct peer is a local
-# or private-network proxy, so a direct caller cannot spoof them.
-FORWARDED_IP_HEADERS = ("CF-Connecting-IP", "X-Real-IP")
-
-
-def _is_private_peer(host: str) -> bool:
+def _parse_ip(value: str | None) -> str | None:
+    if not value:
+        return None
     try:
-        address = ipaddress.ip_address(host)
+        return str(ipaddress.ip_address(value.split(",")[0].strip()))
     except ValueError:
+        return None
+
+
+def _in_networks(host: str | None, cidrs: list[str]) -> bool:
+    address = _parse_ip(host)
+    if address is None:
         return False
-    return address.is_loopback or address.is_private
+    ip = ipaddress.ip_address(address)
+    for cidr in cidrs:
+        try:
+            if ip in ipaddress.ip_network(cidr, strict=False):
+                return True
+        except ValueError:
+            logger.warning("Ignoring invalid TRUSTED_PROXY_CIDRS entry %r", cidr)
+    return False
+
+
+def client_ips(request: Request) -> tuple[str | None, str | None]:
+    """``(client_ip, peer_ip)`` for the audit log.
+
+    ``peer_ip`` is whoever connected to the app. ``client_ip`` is the original
+    client taken from ``TRUSTED_PROXY_IP_HEADER`` when the peer is a trusted
+    proxy and the value is a valid IP, else the peer. Off by default.
+    """
+    peer = request.client.host if request.client else None
+    if config.TRUSTED_PROXY_IP_HEADER and _in_networks(peer, config.TRUSTED_PROXY_CIDRS):
+        forwarded = _parse_ip(request.headers.get(config.TRUSTED_PROXY_IP_HEADER))
+        if forwarded:
+            return forwarded, peer
+    return peer, peer
 
 
 def client_ip(request: Request) -> str | None:
-    """Best-effort original client address, for the audit log."""
-    peer = request.client.host if request.client else None
-    if peer and _is_private_peer(peer):
-        for header in FORWARDED_IP_HEADERS:
-            value = request.headers.get(header)
-            if value:
-                return value.split(",")[0].strip()[:64]
-    return peer
+    return client_ips(request)[0]
 
 
 def _bearer_token(request: Request) -> str | None:

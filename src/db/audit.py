@@ -46,6 +46,7 @@ def record(
     before: Any = None,
     after: Any = None,
     ip: str | None = None,
+    peer_ip: str | None = None,
     user_agent: str | None = None,
 ) -> AuditLog:
     entry = AuditLog(
@@ -58,13 +59,15 @@ def record(
         before=json.dumps(snapshot(before)) if before is not None else None,
         after=json.dumps(snapshot(after)) if after is not None else None,
         ip=ip,
+        peer_ip=peer_ip,
         user_agent=user_agent[:512] if user_agent else None,
     )
     session.add(entry)
     return entry
 
 
-def to_read(entry: AuditLog) -> AuditLogRead:
+def to_read(entry: AuditLog, *, include_client: bool = True) -> AuditLogRead:
+    """``include_client=False`` drops IPs and user agents (not shown to API keys)."""
     assert entry.id is not None
     return AuditLogRead(
         id=entry.id,
@@ -76,8 +79,9 @@ def to_read(entry: AuditLog) -> AuditLogRead:
         entity_id=entry.entity_id,
         before=json.loads(entry.before) if entry.before else None,
         after=json.loads(entry.after) if entry.after else None,
-        ip=entry.ip,
-        user_agent=entry.user_agent,
+        ip=entry.ip if include_client else None,
+        peer_ip=entry.peer_ip if include_client else None,
+        user_agent=entry.user_agent if include_client else None,
     )
 
 

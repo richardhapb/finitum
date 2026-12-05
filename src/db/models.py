@@ -1,13 +1,14 @@
 import os
 from datetime import datetime, UTC
 import json
-from typing import Any, ClassVar, Optional
+from typing import Annotated, Any, ClassVar, Optional
 
 from google.oauth2.credentials import Credentials
 from db.service import get_session
 from utils.logger import get_logger
 
 from pydantic import EmailStr, field_validator
+from pydantic import Field as PydField
 from sqlmodel import Field, Relationship, SQLModel, select, or_, Text, Column
 from parsers.base import Currency
 
@@ -169,7 +170,10 @@ class AuditLog(SQLModel, table=True):
     entity_id: int | None = Field(default=None)
     before: str | None = Field(default=None, sa_column=Column(Text))
     after: str | None = Field(default=None, sa_column=Column(Text))
+    # Best-effort original client address (from a trusted proxy header) and the
+    # address that actually connected to the app.
     ip: str | None = Field(default=None)
+    peer_ip: str | None = Field(default=None)
     user_agent: str | None = Field(default=None)
 
 
@@ -213,18 +217,33 @@ class CategoryOverride(SQLModel, table=True):
     patterns_overridden: bool = Field(default=False)
 
 
+# Input bounds for anything a client (or an agent) can write. Amounts must be
+# finite and positive: NaN/inf cannot be serialized back and would break reads.
+MAX_AMOUNT = 1e15
+MAX_NAME_LENGTH = 200
+MAX_DESCRIPTION_LENGTH = 2000
+MAX_PATTERNS = 200
+MAX_PATTERN_LENGTH = 100
+
+Amount = Annotated[float, PydField(gt=0, le=MAX_AMOUNT, allow_inf_nan=False)]
+Name = Annotated[str, PydField(min_length=1, max_length=MAX_NAME_LENGTH)]
+Description = Annotated[str, PydField(max_length=MAX_DESCRIPTION_LENGTH)]
+Pattern = Annotated[str, PydField(max_length=MAX_PATTERN_LENGTH)]
+Patterns = Annotated[list[Pattern], PydField(max_length=MAX_PATTERNS)]
+
+
 class CategoryCreate(SQLModel):
-    name: str
+    name: Name
     # ``pattern`` is the original single-keyword shape, kept for compatibility.
-    pattern: str | None = None
-    patterns: list[str] | None = None
+    pattern: Pattern | None = None
+    patterns: Patterns | None = None
 
 
 class CategoryUpdate(SQLModel):
     """Partial update: omitted fields are left untouched."""
 
-    name: str | None = None
-    patterns: list[str] | None = None
+    name: Name | None = None
+    patterns: Patterns | None = None
 
 
 class CategoryRead(SQLModel):
@@ -245,43 +264,43 @@ class CategoryRead(SQLModel):
 class ExpenseCreate(SQLModel):
     """Model for creating a new expense via API."""
 
-    commerce: str
-    amount: float
+    commerce: Name
+    amount: Amount
     currency: Currency = Currency.CLP
     category_id: int
     date: datetime | None = None
-    description: str | None = None
+    description: Description | None = None
 
 
 class ExpenseUpdate(SQLModel):
     """Partial update: omitted fields are left untouched."""
 
-    commerce: str | None = None
-    amount: float | None = None
+    commerce: Name | None = None
+    amount: Amount | None = None
     currency: Currency | None = None
     category_id: int | None = None
     date: datetime | None = None
-    description: str | None = None
+    description: Description | None = None
 
 
 class TransferenceCreate(SQLModel):
-    recipient: str
-    amount: float
+    recipient: Name
+    amount: Amount
     currency: Currency = Currency.CLP
     category_id: int
     date: datetime | None = None
-    description: str | None = None
+    description: Description | None = None
 
 
 class TransferenceUpdate(SQLModel):
     """Partial update: omitted fields are left untouched."""
 
-    recipient: str | None = None
-    amount: float | None = None
+    recipient: Name | None = None
+    amount: Amount | None = None
     currency: Currency | None = None
     category_id: int | None = None
     date: datetime | None = None
-    description: str | None = None
+    description: Description | None = None
 
 
 class ApiKeyCreate(SQLModel):
@@ -317,6 +336,7 @@ class AuditLogRead(SQLModel):
     before: Any | None = None
     after: Any | None = None
     ip: str | None = None
+    peer_ip: str | None = None
     user_agent: str | None = None
 
 

@@ -4,11 +4,12 @@ import { apiKeysApi, auditApi } from "../../lib/api";
 import type { ApiKey, ApiKeyCreated, ApiKeyScope, AuditEntry } from "../../types/models";
 
 const EXPIRY_OPTIONS: { label: string; days: number | null }[] = [
-  { label: "Never", days: null },
   { label: "30 days", days: 30 },
   { label: "90 days", days: 90 },
   { label: "1 year", days: 365 },
+  { label: "Never", days: null },
 ];
+const DEFAULT_EXPIRY_DAYS = 90;
 
 function formatDate(value: string | null): string {
   return value ? new Date(value).toLocaleString() : "—";
@@ -32,7 +33,7 @@ export function ApiKeysPanel() {
   const queryClient = useQueryClient();
   const [name, setName] = useState("");
   const [allowWrite, setAllowWrite] = useState(false);
-  const [expiresInDays, setExpiresInDays] = useState<number | null>(null);
+  const [expiresInDays, setExpiresInDays] = useState<number | null>(DEFAULT_EXPIRY_DAYS);
   const [created, setCreated] = useState<ApiKeyCreated | null>(null);
   const [copied, setCopied] = useState(false);
 
@@ -50,7 +51,7 @@ export function ApiKeysPanel() {
       setCreated(key);
       setName("");
       setAllowWrite(false);
-      setExpiresInDays(null);
+      setExpiresInDays(DEFAULT_EXPIRY_DAYS);
       refresh();
     },
     onError: (error: any) => alert(error.response?.data?.detail || "Could not create the key"),

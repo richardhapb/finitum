@@ -25,8 +25,11 @@ curl -H "Authorization: Bearer $FINITUM_API_KEY" https://your-instance/api/expen
   session, so a leaked key cannot mint itself a replacement.
 - **Storage.** Only the SHA-256 of the secret is stored. The `prefix` is public
   and identifies the key in lists and the audit log.
-- **Lifecycle.** Optional expiry (1-3650 days). Revoking is immediate and keeps
-  the row so audit entries still point at it. At most 20 active keys per user.
+- **Lifecycle.** Optional expiry (1-3650 days; the UI defaults to 90). Revoking
+  is immediate and keeps the row so audit entries still point at it. At most 20
+  active keys per user.
+- **Trimmed views.** For keys, `GET /me` omits the email and the ingest address,
+  and `GET /audit` omits IPs and user agents.
 
 ## Endpoints available to keys
 
@@ -46,20 +49,44 @@ currency.
 
 Deletes are **soft**: the row is hidden from every read and can be restored.
 
+Inputs are bounded: amounts must be finite, greater than 0 and at most 1e15;
+names (commerce, recipient, category) at most 200 characters; descriptions
+2000; at most 200 keywords of 100 characters per category.
+
 ## Audit log
 
-Every write, whether from the browser or a key, adds an entry to `audit_log`
-in the same database transaction as the change:
+Every write adds an entry to `audit_log` in the same database transaction as
+the change, whether it comes from the browser (`session`), an API key
+(`api_key`) or a forwarded bank email (`ingest`):
 
-- `actor_type` (`session` or `api_key`) and `api_key_id`
+- `actor_type` and `api_key_id`
 - `action` (e.g. `expense.update`, `category.recategorize`, `api_key.revoke`)
 - `entity_type` / `entity_id`
 - `before` / `after` JSON snapshots
-- `ip` and `user_agent`
+- `ip`, `peer_ip` and `user_agent`
+
+Bulk category operations (recategorize, deleting a custom category) add one
+`<expense|transference>.recategorize` entry per moved transaction, so
+`GET /audit?entity_type=expense&entity_id=N` shows a record's full history.
+
+On PostgreSQL a trigger rejects UPDATE, DELETE and TRUNCATE on `audit_log`.
+Downgrading the migration refuses to run while audit entries or soft-deleted
+rows exist, unless `FINITUM_ALLOW_AUDIT_DROP=1` is set.
 
 Read it with `GET /audit` (filters: `action`, `entity_type`, `entity_id`,
 `api_key_id`). There is no endpoint that edits or deletes entries.
 
-The recorded IP honors `CF-Connecting-IP` and then `X-Real-IP` only when the
-direct peer is a loopback or private address (your reverse proxy). Make sure
-your proxy overwrites those headers.
+### Client IP behind a proxy
+
+`peer_ip` is the address that connected to the app. To also record the
+original client in `ip`, set `TRUSTED_PROXY_IP_HEADER` to the one header your
+proxy sets (`X-Real-IP` for plain nginx, `CF-Connecting-IP` behind
+Cloudflare). It is honored only when the peer is in `TRUSTED_PROXY_CIDRS`
+(default: loopback and private ranges) and the value parses as an IP. Your
+proxy must overwrite that header on every request, otherwise clients can
+choose the logged address. Off by default.
+
+## MCP server
+
+[finitum-mcp](https://github.com/richardhapb/finitum-mcp) exposes these
+endpoints as MCP tools for AI agents.

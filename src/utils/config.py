@@ -21,3 +21,11 @@ INGEST_DOMAIN = os.getenv("INGEST_DOMAIN", "finitum.app")
 INGEST_WEBHOOK_SECRET = os.getenv("INGEST_WEBHOOK_SECRET", "")
 # Legacy Gmail API polling path. Disabled by default now that forwarding ingestion exists.
 GMAIL_POLLING_ENABLED = os.getenv("GMAIL_POLLING_ENABLED", "false") == "true"
+
+# Audit log client IP. The address that connects to the app is always recorded
+# (``peer_ip``). Set TRUSTED_PROXY_IP_HEADER (e.g. "X-Real-IP", or
+# "CF-Connecting-IP" behind Cloudflare) to also record the original client
+# address from that one header, honored only when the connecting peer is in
+# TRUSTED_PROXY_CIDRS. Your proxy must overwrite that header on every request.
+TRUSTED_PROXY_IP_HEADER = os.getenv("TRUSTED_PROXY_IP_HEADER", "").strip()
+TRUSTED_PROXY_CIDRS = os.getenv("TRUSTED_PROXY_CIDRS", "127.0.0.0/8 ::1/128 172.16.0.0/12 10.0.0.0/8").split()

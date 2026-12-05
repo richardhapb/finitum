@@ -14,7 +14,7 @@ from sqlalchemy.pool import StaticPool
 from sqlmodel import Session, SQLModel, create_engine, select
 
 from api import server
-from api.auth import authenticate_api_key, client_ip, generate_api_key, hash_secret
+from api.auth import authenticate_api_key, client_ips, generate_api_key, hash_secret
 from api.jwt import Token
 from db.categories import get_global_category_by_slug
 from db.models import ApiKey, AuditLog, Expense, Transference, User
@@ -412,21 +412,166 @@ def test_session_without_cookie_or_key_is_rejected(app_client):
 
 
 @pytest.mark.parametrize(
-    ("peer", "headers", "expected"),
+    ("header_setting", "peer", "headers", "expected"),
     [
-        ("127.0.0.1", {"CF-Connecting-IP": "203.0.113.7", "X-Real-IP": "172.68.1.1"}, "203.0.113.7"),
-        ("172.18.0.1", {"X-Real-IP": "198.51.100.2"}, "198.51.100.2"),
-        ("127.0.0.1", {}, "127.0.0.1"),
+        # Off by default: proxy headers are ignored, the peer is recorded.
+        ("", "127.0.0.1", {"CF-Connecting-IP": "203.0.113.7"}, ("127.0.0.1", "127.0.0.1")),
+        (
+            "CF-Connecting-IP",
+            "127.0.0.1",
+            {"CF-Connecting-IP": "203.0.113.7", "X-Real-IP": "9.9.9.9"},
+            ("203.0.113.7", "127.0.0.1"),
+        ),
+        ("X-Real-IP", "172.18.0.1", {"X-Real-IP": "198.51.100.2"}, ("198.51.100.2", "172.18.0.1")),
+        # Only the configured header counts.
+        ("X-Real-IP", "127.0.0.1", {"CF-Connecting-IP": "6.6.6.6"}, ("127.0.0.1", "127.0.0.1")),
+        # Values that are not an IP are dropped.
+        ("CF-Connecting-IP", "127.0.0.1", {"CF-Connecting-IP": "not-an-ip; DROP"}, ("127.0.0.1", "127.0.0.1")),
+        ("CF-Connecting-IP", "127.0.0.1", {"CF-Connecting-IP": "6.6.6.6, 1.1.1.1"}, ("6.6.6.6", "127.0.0.1")),
         # A direct, public caller cannot pick the address it is logged under.
-        ("8.8.8.8", {"CF-Connecting-IP": "1.2.3.4"}, "8.8.8.8"),
+        ("CF-Connecting-IP", "8.8.8.8", {"CF-Connecting-IP": "1.2.3.4"}, ("8.8.8.8", "8.8.8.8")),
     ],
 )
-def test_client_ip_trusts_proxy_headers_only_from_private_peers(peer, headers, expected):
+def test_client_ips_honor_only_the_configured_header_from_trusted_peers(
+    monkeypatch, header_setting, peer, headers, expected
+):
     from starlette.requests import Request
 
+    from utils import config
+
+    monkeypatch.setattr(config, "TRUSTED_PROXY_IP_HEADER", header_setting)
     scope = {
         "type": "http",
         "client": (peer, 1234),
         "headers": [(k.lower().encode(), v.encode()) for k, v in headers.items()],
     }
-    assert client_ip(Request(scope)) == expected
+    assert client_ips(Request(scope)) == expected
+
+
+# --- Findings from the security audit ------------------------------------------
+
+
+@pytest.mark.parametrize("amount", ["NaN", "Infinity", "-Infinity", "1e400", "0", "-5", "1e16"])
+def test_non_finite_or_out_of_range_amounts_are_rejected(engine, owner, amount):
+    user_id, browser = owner
+    general = category_id(engine, "general")
+    body = f'{{"commerce": "x", "amount": {amount}, "category_id": {general}}}'
+    response = browser.post("/expenses", content=body, headers={"Content-Type": "application/json"})
+    assert response.status_code == 422
+    assert browser.get("/expenses").status_code == 200
+    assert audit_rows(engine, user_id) == []
+
+
+def test_amount_patch_is_validated_too(engine, owner):
+    _, browser = owner
+    general = category_id(engine, "general")
+    expense = browser.post("/expenses", json={"commerce": "x", "amount": 1, "category_id": general}).json()
+    response = browser.patch(
+        f"/expenses/{expense['id']}", content='{"amount": NaN}', headers={"Content-Type": "application/json"}
+    )
+    assert response.status_code == 422
+    assert browser.get(f"/expenses/{expense['id']}").json()["amount"] == 1
+
+
+def test_oversized_inputs_are_rejected(engine, owner):
+    _, browser = owner
+    general = category_id(engine, "general")
+    assert (
+        browser.post("/expenses", json={"commerce": "x" * 201, "amount": 1, "category_id": general}).status_code == 422
+    )
+    assert (
+        browser.post(
+            "/expenses", json={"commerce": "x", "amount": 1, "category_id": general, "description": "d" * 2001}
+        ).status_code
+        == 422
+    )
+    assert browser.post("/categories", json={"name": "n" * 201}).status_code == 422
+    assert (
+        browser.post("/categories", json={"name": "Many", "patterns": [f"p{i}" for i in range(201)]}).status_code == 422
+    )
+    assert browser.post("/categories", json={"name": "Long", "patterns": ["p" * 101]}).status_code == 422
+
+
+def test_huge_offsets_are_rejected_not_500(owner):
+    _, browser = owner
+    for path in ("/expenses", "/transferences", "/audit"):
+        assert browser.get(path, params={"offset": 10**20}).status_code == 422
+
+
+def test_text_search_treats_wildcards_literally(engine, owner):
+    _, browser = owner
+    general = category_id(engine, "general")
+    for commerce in ("100% Natural", "Anything"):
+        browser.post("/expenses", json={"commerce": commerce, "amount": 1, "category_id": general})
+    assert [e["commerce"] for e in browser.get("/expenses", params={"q": "%"}).json()] == ["100% Natural"]
+    assert browser.get("/expenses", params={"q": "_"}).json() == []
+
+
+def test_keys_get_a_trimmed_profile_and_audit_view(owner, monkeypatch):
+    monkeypatch.setattr(server.ingest, "get_last_email_at", lambda *_: None)
+    _, browser = owner
+    agent = key_client(mint(browser, ["read"])["key"])
+
+    profile = agent.get("/me").json()
+    assert "email" not in profile
+    assert "ingest_address" not in profile
+    assert profile["username"] == "owner"
+    assert "email" in browser.get("/me").json()
+
+    entry = agent.get("/audit").json()[0]
+    assert entry["ip"] is None
+    assert entry["peer_ip"] is None
+    assert entry["user_agent"] is None
+    assert browser.get("/audit").json()[0]["user_agent"]
+
+
+def test_category_delete_audits_every_moved_transaction(engine, owner):
+    _, browser = owner
+    agent = key_client(mint(browser, ["read", "write"])["key"])
+    general = category_id(engine, "general")
+    category = agent.post("/categories", json={"name": "Pets"}).json()
+    live = agent.post("/expenses", json={"commerce": "a", "amount": 1, "category_id": category["id"]}).json()
+    gone = agent.post("/expenses", json={"commerce": "b", "amount": 1, "category_id": category["id"]}).json()
+    agent.delete(f"/expenses/{gone['id']}")
+
+    response = agent.delete(f"/categories/{category['id']}").json()
+    assert response["reassigned_expenses"] == 1  # only visible rows are counted
+
+    history = agent.get("/audit", params={"entity_type": "expense", "entity_id": live["id"]}).json()
+    assert history[0]["action"] == "expense.recategorize"
+    assert history[0]["before"] == {"category_id": category["id"]}
+    assert history[0]["after"] == {"category_id": general, "reason": "category.delete"}
+    # The soft-deleted row moved too (its category is gone), and that is recorded.
+    gone_history = agent.get("/audit", params={"entity_type": "expense", "entity_id": gone["id"]}).json()
+    assert gone_history[0]["action"] == "expense.recategorize"
+    summary = agent.get("/audit", params={"action": "category.delete"}).json()[0]
+    assert {c["id"]: c["deleted"] for c in summary["after"]["changes"]} == {live["id"]: False, gone["id"]: True}
+
+
+def test_recategorize_moves_show_up_in_each_transactions_history(engine, owner):
+    _, browser = owner
+    general = category_id(engine, "general")
+    browser.post("/categories", json={"name": "Bakery", "patterns": ["panaderia"]})
+    expense = browser.post("/expenses", json={"commerce": "PANADERIA", "amount": 1, "category_id": general}).json()
+    browser.post("/categories/recategorize")
+    history = browser.get("/audit", params={"entity_type": "expense", "entity_id": expense["id"]}).json()
+    assert [e["action"] for e in history] == ["expense.recategorize", "expense.create"]
+    assert history[0]["after"]["reason"] == "category.recategorize"
+
+
+def test_category_writes_commit_once_with_complete_entries(engine, owner):
+    user_id, browser = owner
+    category = browser.post("/categories", json={"name": "Gym", "patterns": ["gym"]}).json()
+    [entry] = audit_rows(engine, user_id)
+    assert entry.entity_id == category["id"]
+    assert '"slug"' in (entry.after or "")  # the stored result, not the request payload
+
+
+def test_snapshots_match_what_reads_return(engine, owner):
+    _, browser = owner
+    general = category_id(engine, "general")
+    created = browser.post(
+        "/expenses", json={"commerce": "x", "amount": 1, "category_id": general, "date": "2026-01-01T12:00:00Z"}
+    ).json()
+    entry = browser.get("/audit", params={"action": "expense.create"}).json()[0]
+    assert entry["after"]["date"] == browser.get(f"/expenses/{created['id']}").json()["date"]
