@@ -223,6 +223,22 @@ class EmailParser:
         return Transference(amount_str, recipient_str, msg.date)
 
 
+def _audit_ingest(session: Session, user_id: int, kind: str, row: DbExpense | DbTransference) -> None:
+    """Record a transaction created from a forwarded email, in the same commit."""
+    from db import audit
+
+    audit.record(
+        session,
+        user_id=user_id,
+        actor_type="ingest",
+        api_key_id=None,
+        action=f"{kind}.create",
+        entity_type=kind,
+        entity_id=row.id,
+        after=row.model_dump(exclude={"user_id"}),
+    )
+
+
 def save_expense(
     user_id: int, parser: EmailParser, msg: Message, session: Session
 ) -> DbTransference | DbExpense | None:
@@ -239,6 +255,8 @@ def save_expense(
         db_transference = transference_to_db_model(transference, category.id)
         db_transference.user_id = user_id
         session.add(db_transference)
+        session.flush()
+        _audit_ingest(session, user_id, "transference", db_transference)
         session.commit()
         session.refresh(db_transference)
         return db_transference
@@ -251,6 +269,8 @@ def save_expense(
         db_expense = expense_to_db_model(expense, category.id)
         db_expense.user_id = user_id
         session.add(db_expense)
+        session.flush()
+        _audit_ingest(session, user_id, "expense", db_expense)
         session.commit()
         session.refresh(db_expense)
         return db_expense

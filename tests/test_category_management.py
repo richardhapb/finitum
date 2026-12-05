@@ -15,7 +15,7 @@ from sqlalchemy.pool import StaticPool
 from sqlmodel import Session, SQLModel, create_engine, select
 
 from api import server
-from api.jwt import get_current_user
+from api.auth import Principal, get_principal
 from db.categories import (
     CategoryNotFoundError,
     create_custom_category,
@@ -366,12 +366,12 @@ def client(engine) -> Iterator[TestClient]:
         with Session(engine) as session:
             yield session
 
-    def override_user() -> User:
+    def override_principal() -> Principal:
         with Session(engine) as session:
-            return session.get(User, user_id)
+            return Principal.from_session(session.get(User, user_id))
 
     server.app.dependency_overrides[get_session] = override_session
-    server.app.dependency_overrides[get_current_user] = override_user
+    server.app.dependency_overrides[get_principal] = override_principal
     test_client = TestClient(server.app)
     test_client.user_id = user_id
     yield test_client

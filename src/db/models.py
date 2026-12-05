@@ -1,13 +1,15 @@
 import os
 from datetime import datetime, UTC
 import json
-from typing import Any, ClassVar, Optional
+from typing import Annotated, Any, ClassVar, Optional
 
 from google.oauth2.credentials import Credentials
 from db.service import get_session
 from utils.logger import get_logger
 
 from pydantic import EmailStr, field_validator
+from pydantic import Field as PydField
+from pydantic import StringConstraints
 from sqlmodel import Field, Relationship, SQLModel, select, or_, Text, Column
 from parsers.base import Currency
 
@@ -106,6 +108,9 @@ class Expense(SQLModel, table=True):
     category_id: int = Field(foreign_key="categories.id", index=True)
     date: datetime = Field(default_factory=minimum_date_factory)
     description: str | None = Field(default=None)
+    # Soft delete: deleted rows are hidden from every read but kept so the
+    # deletion can be audited and undone.
+    deleted_at: datetime | None = Field(default=None, index=True)
 
 
 class Transference(SQLModel, table=True):
@@ -118,6 +123,59 @@ class Transference(SQLModel, table=True):
     category_id: int = Field(foreign_key="categories.id", index=True)
     date: datetime = Field(default_factory=minimum_date_factory)
     description: str | None = Field(default=None)
+    deleted_at: datetime | None = Field(default=None, index=True)
+
+
+class ApiKey(SQLModel, table=True):
+    """A long-lived credential a user mints for scripts and agents.
+
+    Only the SHA-256 of the secret is stored. ``prefix`` is the public part of
+    the key (``fin_<prefix>_<secret>``) used to find the row without scanning.
+    """
+
+    __tablename__ = "api_keys"
+
+    id: int | None = Field(default=None, primary_key=True)
+    user_id: int = Field(foreign_key="users.id", index=True)
+    name: str
+    prefix: str = Field(unique=True, index=True)
+    key_hash: str
+    # Space separated, e.g. "read write".
+    scopes: str = Field(default="read")
+    created_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
+    last_used_at: datetime | None = Field(default=None)
+    expires_at: datetime | None = Field(default=None)
+    revoked_at: datetime | None = Field(default=None)
+
+    def scope_set(self) -> set[str]:
+        return set(self.scopes.split())
+
+
+class AuditLog(SQLModel, table=True):
+    """Append-only record of every write made through the API.
+
+    Rows are written in the same transaction as the change they describe and
+    no endpoint updates or deletes them.
+    """
+
+    __tablename__ = "audit_log"
+
+    id: int | None = Field(default=None, primary_key=True)
+    user_id: int = Field(foreign_key="users.id", index=True)
+    created_at: datetime = Field(default_factory=lambda: datetime.now(UTC), index=True)
+    # "session" (browser login) or "api_key".
+    actor_type: str
+    api_key_id: int | None = Field(default=None, foreign_key="api_keys.id", index=True)
+    action: str = Field(index=True)
+    entity_type: str
+    entity_id: int | None = Field(default=None)
+    before: str | None = Field(default=None, sa_column=Column(Text))
+    after: str | None = Field(default=None, sa_column=Column(Text))
+    # Best-effort original client address (from a trusted proxy header) and the
+    # address that actually connected to the app.
+    ip: str | None = Field(default=None)
+    peer_ip: str | None = Field(default=None)
+    user_agent: str | None = Field(default=None)
 
 
 class Category(SQLModel, table=True):
@@ -160,18 +218,33 @@ class CategoryOverride(SQLModel, table=True):
     patterns_overridden: bool = Field(default=False)
 
 
+# Input bounds for anything a client (or an agent) can write. Amounts must be
+# finite and positive: NaN/inf cannot be serialized back and would break reads.
+MAX_AMOUNT = 1e15
+MAX_NAME_LENGTH = 200
+MAX_DESCRIPTION_LENGTH = 2000
+MAX_PATTERNS = 200
+MAX_PATTERN_LENGTH = 100
+
+Amount = Annotated[float, PydField(gt=0, le=MAX_AMOUNT, allow_inf_nan=False)]
+Name = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=MAX_NAME_LENGTH)]
+Description = Annotated[str, PydField(max_length=MAX_DESCRIPTION_LENGTH)]
+Pattern = Annotated[str, PydField(max_length=MAX_PATTERN_LENGTH)]
+Patterns = Annotated[list[Pattern], PydField(max_length=MAX_PATTERNS)]
+
+
 class CategoryCreate(SQLModel):
-    name: str
+    name: Name
     # ``pattern`` is the original single-keyword shape, kept for compatibility.
-    pattern: str | None = None
-    patterns: list[str] | None = None
+    pattern: Pattern | None = None
+    patterns: Patterns | None = None
 
 
 class CategoryUpdate(SQLModel):
     """Partial update: omitted fields are left untouched."""
 
-    name: str | None = None
-    patterns: list[str] | None = None
+    name: Name | None = None
+    patterns: Patterns | None = None
 
 
 class CategoryRead(SQLModel):
@@ -192,12 +265,80 @@ class CategoryRead(SQLModel):
 class ExpenseCreate(SQLModel):
     """Model for creating a new expense via API."""
 
-    commerce: str
-    amount: float
+    commerce: Name
+    amount: Amount
     currency: Currency = Currency.CLP
     category_id: int
     date: datetime | None = None
-    description: str | None = None
+    description: Description | None = None
+
+
+class ExpenseUpdate(SQLModel):
+    """Partial update: omitted fields are left untouched."""
+
+    commerce: Name | None = None
+    amount: Amount | None = None
+    currency: Currency | None = None
+    category_id: int | None = None
+    date: datetime | None = None
+    description: Description | None = None
+
+
+class TransferenceCreate(SQLModel):
+    recipient: Name
+    amount: Amount
+    currency: Currency = Currency.CLP
+    category_id: int
+    date: datetime | None = None
+    description: Description | None = None
+
+
+class TransferenceUpdate(SQLModel):
+    """Partial update: omitted fields are left untouched."""
+
+    recipient: Name | None = None
+    amount: Amount | None = None
+    currency: Currency | None = None
+    category_id: int | None = None
+    date: datetime | None = None
+    description: Description | None = None
+
+
+class ApiKeyCreate(SQLModel):
+    name: str = Field(min_length=1, max_length=100)
+    scopes: list[str] = ["read"]
+    expires_in_days: int | None = Field(default=None, ge=1, le=3650)
+
+
+class ApiKeyRead(SQLModel):
+    id: int
+    name: str
+    prefix: str
+    scopes: list[str]
+    created_at: datetime
+    last_used_at: datetime | None = None
+    expires_at: datetime | None = None
+    revoked_at: datetime | None = None
+
+
+class ApiKeyCreated(ApiKeyRead):
+    # The full key. Returned exactly once, at creation.
+    key: str
+
+
+class AuditLogRead(SQLModel):
+    id: int
+    created_at: datetime
+    actor_type: str
+    api_key_id: int | None = None
+    action: str
+    entity_type: str
+    entity_id: int | None = None
+    before: Any | None = None
+    after: Any | None = None
+    ip: str | None = None
+    peer_ip: str | None = None
+    user_agent: str | None = None
 
 
 class ExpenseRead(SQLModel):

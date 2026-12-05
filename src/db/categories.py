@@ -3,7 +3,7 @@ from __future__ import annotations
 import unicodedata
 from dataclasses import dataclass, field
 
-from sqlmodel import Session, select
+from sqlmodel import Session, col, select
 
 from category_catalog import GENERAL_CATEGORY_SLUG, get_builtin_category_definitions, slugify_category_name
 from db.models import (
@@ -301,37 +301,61 @@ def resolve_category_for_user_text(session: Session, user_id: int, text: str, fa
     return get_global_category_by_slug(session, fallback_slug)
 
 
-def recategorize_transactions(session: Session, user_id: int) -> dict[str, int]:
+def recategorize_transactions(
+    session: Session, user_id: int, changes: list[dict[str, object]] | None = None, *, commit: bool = True
+) -> dict[str, int]:
     """Re-apply the user's keywords to their stored expenses and transferences.
 
     Only rows whose text matches a keyword move; anything unmatched keeps the
     category it has, so manual assignments are never wiped by a backfill.
+    Soft-deleted rows are left alone. When ``changes`` is given, one entry per
+    moved row is appended to it (for the audit log).
     """
     sync_builtin_categories(session)
     categories, patterns_by_category_id = _visible_categories_with_patterns(session, user_id)
 
     expenses_updated = 0
-    for expense in session.exec(select(Expense).where(Expense.user_id == user_id)).all():
+    expenses = session.exec(select(Expense).where(Expense.user_id == user_id, col(Expense.deleted_at).is_(None)))
+    for expense in expenses.all():
         match = _match_category_for_text(expense.commerce, user_id, categories, patterns_by_category_id)
         if match is None or match.id is None or match.id == expense.category_id:
             continue
+        if changes is not None:
+            changes.append({"type": "expense", "id": expense.id, "from": expense.category_id, "to": match.id})
         expense.category_id = match.id
         session.add(expense)
         expenses_updated += 1
 
     transferences_updated = 0
-    for transference in session.exec(select(Transference).where(Transference.user_id == user_id)).all():
+    transferences = session.exec(
+        select(Transference).where(Transference.user_id == user_id, col(Transference.deleted_at).is_(None))
+    )
+    for transference in transferences.all():
         match = _match_category_for_text(transference.recipient, user_id, categories, patterns_by_category_id)
         if match is None or match.id is None or match.id == transference.category_id:
             continue
+        if changes is not None:
+            changes.append(
+                {"type": "transference", "id": transference.id, "from": transference.category_id, "to": match.id}
+            )
         transference.category_id = match.id
         session.add(transference)
         transferences_updated += 1
 
     if expenses_updated or transferences_updated:
-        session.commit()
+        _finish(session, commit)
 
     return {"expenses": expenses_updated, "transferences": transferences_updated}
+
+
+def _finish(session: Session, commit: bool, *objects: object) -> None:
+    """Commit, or only flush so the caller can commit together with its audit entry."""
+    if commit:
+        session.commit()
+    else:
+        session.flush()
+    for obj in objects:
+        session.refresh(obj)
 
 
 def _assert_name_available(
@@ -365,7 +389,7 @@ def _replace_patterns(session: Session, category: Category, user_id: int, patter
         session.add(CategoryPattern(category_id=category.id, user_id=user_id, pattern=pattern))
 
 
-def create_custom_category(session: Session, user_id: int, payload: CategoryCreate) -> Category:
+def create_custom_category(session: Session, user_id: int, payload: CategoryCreate, *, commit: bool = True) -> Category:
     normalized_name = payload.name.strip()
     if not normalized_name:
         raise ValueError("Category name is required")
@@ -393,8 +417,7 @@ def create_custom_category(session: Session, user_id: int, payload: CategoryCrea
     for pattern in patterns:
         session.add(CategoryPattern(category_id=category.id, user_id=user_id, pattern=pattern))
 
-    session.commit()
-    session.refresh(category)
+    _finish(session, commit, category)
     return category
 
 
@@ -468,7 +491,7 @@ def _apply_builtin_category_override(
     session.add(override)
 
 
-def update_category(session: Session, user_id: int, category_id: int, payload: CategoryUpdate) -> Category:
+def update_category(session: Session, user_id: int, category_id: int, payload: CategoryUpdate, *, commit: bool = True) -> Category:
     """Rename a category and/or replace its keywords.
 
     A user's own category is edited in place. Builtin categories are shared
@@ -494,12 +517,11 @@ def update_category(session: Session, user_id: int, category_id: int, payload: C
     else:
         _apply_builtin_category_override(session, category, user_id, name, payload.patterns)
 
-    session.commit()
-    session.refresh(category)
+    _finish(session, commit, category)
     return category
 
 
-def reset_builtin_category(session: Session, user_id: int, category_id: int) -> Category:
+def reset_builtin_category(session: Session, user_id: int, category_id: int, *, commit: bool = True) -> Category:
     """Drop the user's customization of a builtin category."""
     category = get_visible_category(session, category_id, user_id)
     if category is None:
@@ -525,15 +547,23 @@ def reset_builtin_category(session: Session, user_id: int, category_id: int) -> 
     for pattern in forked_patterns:
         session.delete(pattern)
 
-    session.commit()
-    session.refresh(category)
+    _finish(session, commit, category)
     return category
 
 
-def delete_custom_category(session: Session, user_id: int, category_id: int) -> int:
+def delete_custom_category(
+    session: Session,
+    user_id: int,
+    category_id: int,
+    changes: list[dict[str, object]] | None = None,
+    *,
+    commit: bool = True,
+) -> int:
     """Delete one of the user's own categories.
 
-    Its transactions move to the general category. Returns how many moved.
+    Its transactions move to the general category, soft-deleted ones included
+    (the category row goes away). Returns how many visible transactions moved.
+    When ``changes`` is given, one entry per moved row is appended to it.
     """
     category = get_visible_category(session, category_id, user_id)
     if category is None:
@@ -548,7 +578,20 @@ def delete_custom_category(session: Session, user_id: int, category_id: int) -> 
     transferences = session.exec(
         select(Transference).where(Transference.user_id == user_id, Transference.category_id == category.id)
     ).all()
-    for transaction in [*expenses, *transferences]:
+    visible_moved = 0
+    for kind, transaction in [*(("expense", e) for e in expenses), *(("transference", t) for t in transferences)]:
+        if changes is not None:
+            changes.append(
+                {
+                    "type": kind,
+                    "id": transaction.id,
+                    "from": transaction.category_id,
+                    "to": general_category.id,
+                    "deleted": transaction.deleted_at is not None,
+                }
+            )
+        if transaction.deleted_at is None:
+            visible_moved += 1
         transaction.category_id = general_category.id
         session.add(transaction)
 
@@ -560,5 +603,5 @@ def delete_custom_category(session: Session, user_id: int, category_id: int) -> 
         session.delete(override)
 
     session.delete(category)
-    session.commit()
-    return len(expenses) + len(transferences)
+    _finish(session, commit)
+    return visible_moved

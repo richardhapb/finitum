@@ -1,14 +1,16 @@
 import json
+import math
 import os
 from collections.abc import AsyncGenerator, Mapping
 from contextlib import asynccontextmanager
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, cast
 
 import google.auth.transport.requests
 import redis
 from fastapi import Depends, FastAPI, Query, Request, Response, status
-from fastapi.exceptions import HTTPException
+from fastapi.encoders import jsonable_encoder
+from fastapi.exceptions import HTTPException, RequestValidationError
 from fastapi.responses import JSONResponse, RedirectResponse
 from google.auth.exceptions import GoogleAuthError
 from google.oauth2 import id_token as google_id_token
@@ -16,10 +18,21 @@ from oauthlib.oauth2.rfc6749.errors import OAuth2Error
 from slowapi import Limiter, _rate_limit_exceeded_handler  # noqa: PLC2701
 from slowapi.errors import RateLimitExceeded
 from slowapi.util import get_remote_address
-from sqlmodel import Session, or_, select
+from sqlmodel import Session, col, func, or_, select
 from starlette.middleware.cors import CORSMiddleware
 
+from api.auth import (
+    SCOPE_READ,
+    VALID_SCOPES,
+    Principal,
+    client_ips,
+    generate_api_key,
+    require_read,
+    require_session,
+    require_write,
+)
 from api.jwt import Token, get_current_user, set_access_cookie, set_refresh_cookie
+from db import audit
 from db.categories import (
     CategoryNotFoundError,
     CategoryView,
@@ -34,14 +47,23 @@ from db.categories import (
     update_category,
 )
 from db.models import (
+    ApiKey,
+    ApiKeyCreate,
+    ApiKeyCreated,
+    ApiKeyRead,
+    AuditLog,
+    AuditLogRead,
     Category,
     CategoryCreate,
     CategoryRead,
     CategoryUpdate,
     Expense as DBExpense,
     ExpenseRead,
+    ExpenseUpdate,
     Transference as DBTransference,
+    TransferenceCreate,
     TransferenceRead,
+    TransferenceUpdate,
 )
 from db.models import (
     ExpenseCreate,
@@ -102,6 +124,26 @@ app = FastAPI(
 limiter = Limiter(key_func=get_remote_address)
 app.state.limiter = limiter
 app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
+
+
+def _json_safe(value: object) -> object:
+    if isinstance(value, float) and not math.isfinite(value):
+        return str(value)
+    if isinstance(value, dict):
+        return {key: _json_safe(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_safe(item) for item in value]
+    return value
+
+
+@app.exception_handler(RequestValidationError)
+async def validation_error_handler(_request: Request, exc: RequestValidationError) -> JSONResponse:  # noqa: RUF029
+    """The default 422 echoes the input back, and NaN/Infinity cannot be encoded (500)."""
+    return JSONResponse(
+        status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+        content={"detail": jsonable_encoder(_json_safe(exc.errors()))},
+    )
+
 
 # CORS: Must use explicit origins when credentials are enabled (not "*")
 _default_origins = "http://localhost:5173 http://localhost:9090 http://localhost:8081"
@@ -336,19 +378,30 @@ def logout(response: Response) -> dict[str, str]:
 
 @app.get("/me")
 def get_current_user_info(
-    current_user: User = Depends(get_current_user),
+    principal: Principal = Depends(require_read),
 ) -> JSONResponse:
-    """Get current user info including Google credentials and forwarding status."""
-    return JSONResponse(content=serialize_user_info(current_user))
+    """Get current user info including Google credentials and forwarding status.
+
+    API keys get a trimmed view: no email and no ingest address (the address
+    lets anyone feed mail into the user's parser pipeline).
+    """
+    info = serialize_user_info(principal.user)
+    if principal.api_key is not None:
+        for field in ("email", "ingest_address"):
+            info.pop(field, None)
+    return JSONResponse(content=info)
 
 
 @app.patch("/me")
 def update_current_user(
+    request: Request,
     user_update: UserUpdate,
-    current_user: User = Depends(get_current_user),
+    principal: Principal = Depends(require_session),
     session: Session = Depends(get_session),
 ) -> JSONResponse:
-    """Update current user's profile."""
+    """Update current user's profile. Browser session only: API keys cannot change the account."""
+    current_user = principal.user
+    before = {"username": current_user.username, "bank": current_user.bank}
     if user_update.username:
         # Check if username is taken
         existing = session.exec(
@@ -362,6 +415,10 @@ def update_current_user(
         current_user.bank = user_update.bank
 
     session.add(current_user)
+    audit_write(
+        session, principal, request, action="user.update", entity_type="user", entity_id=current_user.id,
+        before=before, after={"username": current_user.username, "bank": current_user.bank},
+    )
     session.commit()
     session.refresh(current_user)
 
@@ -424,32 +481,99 @@ async def ingest_email(
     return JSONResponse(content={"status": result.outcome.value})
 
 
+def audit_write(
+    session: Session,
+    principal: Principal,
+    request: Request,
+    *,
+    action: str,
+    entity_type: str,
+    entity_id: int | None,
+    before: object = None,
+    after: object = None,
+) -> AuditLog:
+    """Stage an audit entry in ``session``; it commits with the change."""
+    ip, peer_ip = client_ips(request)
+    return audit.record(
+        session,
+        user_id=principal.user_id,
+        actor_type=principal.actor_type,
+        api_key_id=principal.api_key.id if principal.api_key else None,
+        action=action,
+        entity_type=entity_type,
+        entity_id=entity_id,
+        before=before,
+        after=after,
+        ip=ip,
+        peer_ip=peer_ip,
+        user_agent=request.headers.get("User-Agent"),
+    )
+
+
+def audit_moves(
+    session: Session, principal: Principal, request: Request, changes: list[dict[str, object]], reason: str
+) -> None:
+    """One entry per transaction a bulk category operation moved, so each record's history is complete."""
+    for change in changes:
+        entity_id = change["id"]
+        audit_write(
+            session,
+            principal,
+            request,
+            action=f"{change['type']}.recategorize",
+            entity_type=str(change["type"]),
+            entity_id=entity_id if isinstance(entity_id, int) else None,
+            before={"category_id": change["from"]},
+            after={"category_id": change["to"], "reason": reason},
+        )
+
+
+def visible_category_view(session: Session, user_id: int, category_id: int) -> CategoryRead | None:
+    category = get_visible_category(session, category_id, user_id)
+    if category is None:
+        return None
+    return serialize_category(get_category_view(session, user_id, category))
+
+
 @app.get("/categories", response_model=list[CategoryRead])
 def get_categories(
-    current_user: User = Depends(get_current_user),
+    principal: Principal = Depends(require_read),
     session: Session = Depends(get_session),
 ) -> list[CategoryRead]:
-    views = list_category_views(session, require_user_id(current_user))
+    views = list_category_views(session, principal.user_id)
     return [serialize_category(view) for view in views]
+
+
+# The category helpers run with ``commit=False``: the route stages the audit
+# entry and commits once, so a change is never stored without its entry.
 
 
 @app.post("/categories", response_model=CategoryRead, status_code=status.HTTP_201_CREATED)
 def create_category(
+    request: Request,
     category_data: CategoryCreate,
-    current_user: User = Depends(get_current_user),
+    principal: Principal = Depends(require_write),
     session: Session = Depends(get_session),
 ) -> CategoryRead:
-    user_id = require_user_id(current_user)
+    user_id = principal.user_id
     try:
-        category = create_custom_category(session, user_id, category_data)
+        category = create_custom_category(session, user_id, category_data, commit=False)
     except ValueError as exc:
+        session.rollback()
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
-    return serialize_category(get_category_view(session, user_id, category))
+    result = serialize_category(get_category_view(session, user_id, category))
+    audit_write(
+        session, principal, request, action="category.create", entity_type="category", entity_id=result.id,
+        after=result,
+    )
+    session.commit()
+    return result
 
 
 @app.post("/categories/recategorize")
 def recategorize_categories(
-    current_user: User = Depends(get_current_user),
+    request: Request,
+    principal: Principal = Depends(require_write),
     session: Session = Depends(get_session),
 ) -> JSONResponse:
     """Re-apply the current keywords to already stored transactions.
@@ -457,7 +581,14 @@ def recategorize_categories(
     Transactions that match no keyword keep their category, so manual choices
     survive the backfill.
     """
-    updated = recategorize_transactions(session, require_user_id(current_user))
+    changes: list[dict[str, object]] = []
+    updated = recategorize_transactions(session, principal.user_id, changes, commit=False)
+    audit_write(
+        session, principal, request, action="category.recategorize", entity_type="category", entity_id=None,
+        after={"changes": changes},
+    )
+    audit_moves(session, principal, request, changes, "category.recategorize")
+    session.commit()
     return JSONResponse(
         content={
             "msg": "OK",
@@ -469,9 +600,10 @@ def recategorize_categories(
 
 @app.patch("/categories/{category_id}", response_model=CategoryRead)
 def patch_category(
+    request: Request,
     category_id: int,
     category_data: CategoryUpdate,
-    current_user: User = Depends(get_current_user),
+    principal: Principal = Depends(require_write),
     session: Session = Depends(get_session),
 ) -> CategoryRead:
     """Rename a category and/or replace its keywords.
@@ -479,64 +611,183 @@ def patch_category(
     Builtin categories are shared, so edits are stored as a private override
     for the current user only.
     """
-    user_id = require_user_id(current_user)
+    user_id = principal.user_id
+    before = visible_category_view(session, user_id, category_id)
+    if before is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Category not found")
     try:
-        category = update_category(session, user_id, category_id, category_data)
+        category = update_category(session, user_id, category_id, category_data, commit=False)
     except CategoryNotFoundError as exc:
+        session.rollback()
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
     except ValueError as exc:
+        session.rollback()
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
-    return serialize_category(get_category_view(session, user_id, category))
+    result = serialize_category(get_category_view(session, user_id, category))
+    audit_write(
+        session, principal, request, action="category.update", entity_type="category", entity_id=category_id,
+        before=before, after=result,
+    )
+    session.commit()
+    return result
 
 
 @app.post("/categories/{category_id}/reset", response_model=CategoryRead)
 def reset_category(
+    request: Request,
     category_id: int,
-    current_user: User = Depends(get_current_user),
+    principal: Principal = Depends(require_write),
     session: Session = Depends(get_session),
 ) -> CategoryRead:
     """Restore a builtin category to its default name and keywords."""
-    user_id = require_user_id(current_user)
+    user_id = principal.user_id
+    before = visible_category_view(session, user_id, category_id)
+    if before is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Category not found")
     try:
-        category = reset_builtin_category(session, user_id, category_id)
+        category = reset_builtin_category(session, user_id, category_id, commit=False)
     except CategoryNotFoundError as exc:
+        session.rollback()
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
     except ValueError as exc:
+        session.rollback()
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
-    return serialize_category(get_category_view(session, user_id, category))
+    result = serialize_category(get_category_view(session, user_id, category))
+    audit_write(
+        session, principal, request, action="category.reset", entity_type="category", entity_id=category_id,
+        before=before, after=result,
+    )
+    session.commit()
+    return result
 
 
 @app.delete("/categories/{category_id}")
 def delete_category(
+    request: Request,
     category_id: int,
-    current_user: User = Depends(get_current_user),
+    principal: Principal = Depends(require_write),
     session: Session = Depends(get_session),
 ) -> JSONResponse:
     """Delete a custom category; its expenses fall back to the general one."""
-    user_id = require_user_id(current_user)
+    user_id = principal.user_id
+    before = visible_category_view(session, user_id, category_id)
+    if before is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Category not found")
+    changes: list[dict[str, object]] = []
     try:
-        reassigned = delete_custom_category(session, user_id, category_id)
+        reassigned = delete_custom_category(session, user_id, category_id, changes, commit=False)
     except CategoryNotFoundError as exc:
+        session.rollback()
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
     except ValueError as exc:
+        session.rollback()
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    audit_write(
+        session, principal, request, action="category.delete", entity_type="category", entity_id=category_id,
+        before=before, after={"changes": changes},
+    )
+    audit_moves(session, principal, request, changes, "category.delete")
+    session.commit()
     return JSONResponse(content={"msg": "OK", "reassigned_expenses": reassigned})
+
+
+# --- Transactions -----------------------------------------------------------
+#
+# Expenses and transferences share the same shape of endpoints: list with
+# filters, get one, create, partial update, soft delete and restore. Every write
+# stages an audit entry that commits in the same transaction as the change.
+
+
+MAX_OFFSET = 1_000_000
+
+
+def _like_pattern(text: str) -> str:
+    """Match ``text`` literally inside a LIKE pattern."""
+    escaped = text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    return f"%{escaped}%"
+
+
+def _transaction_filters(
+    model: type[DBExpense] | type[DBTransference],
+    text_column: object,
+    *,
+    since: datetime | None = None,
+    until: datetime | None = None,
+    category_id: int | None = None,
+    q: str | None = None,
+) -> list[object]:
+    clauses: list[object] = []
+    if since is not None:
+        clauses.append(model.date >= since)
+    if until is not None:
+        clauses.append(model.date < until)
+    if category_id is not None:
+        clauses.append(model.category_id == category_id)
+    if q:
+        clauses.append(col(text_column).ilike(_like_pattern(q), escape="\\"))
+    return clauses
+
+
+def _require_category(session: Session, category_id: int, user_id: int) -> Category:
+    category = get_visible_category(session, category_id, user_id)
+    if category is None or category.id is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Category not found")
+    return category
+
+
+def _get_expense(session: Session, user_id: int, expense_id: int, *, deleted: bool = False) -> DBExpense:
+    query = select(DBExpense).where(DBExpense.user_id == user_id, DBExpense.id == expense_id)
+    query = query.where(col(DBExpense.deleted_at).is_not(None) if deleted else col(DBExpense.deleted_at).is_(None))
+    expense = session.exec(query).first()
+    if not expense:
+        raise HTTPException(detail=f"Expense not found: {expense_id}", status_code=status.HTTP_404_NOT_FOUND)
+    return expense
+
+
+def _get_transference(session: Session, user_id: int, transference_id: int, *, deleted: bool = False) -> DBTransference:
+    query = select(DBTransference).where(DBTransference.user_id == user_id, DBTransference.id == transference_id)
+    query = query.where(
+        col(DBTransference.deleted_at).is_not(None) if deleted else col(DBTransference.deleted_at).is_(None)
+    )
+    transference = session.exec(query).first()
+    if not transference:
+        raise HTTPException(detail=f"Transference not found: {transference_id}", status_code=status.HTTP_404_NOT_FOUND)
+    return transference
+
+
+def _read_expense(session: Session, user_id: int, expense: DBExpense) -> ExpenseRead:
+    category = session.get(Category, expense.category_id)
+    assert category is not None
+    return serialize_expense(expense, category, get_category_name_overrides(session, user_id))
+
+
+def _read_transference(session: Session, user_id: int, transference: DBTransference) -> TransferenceRead:
+    category = session.get(Category, transference.category_id)
+    assert category is not None
+    return serialize_transference(transference, category, get_category_name_overrides(session, user_id))
 
 
 @app.get("/expenses", response_model=list[ExpenseRead])
 def get_expenses(
-    current_user: User = Depends(get_current_user),
+    principal: Principal = Depends(require_read),
     session: Session = Depends(get_session),
     limit: int = Query(default=100, ge=1, le=500),
-    offset: int = Query(default=0, ge=0),
+    offset: int = Query(default=0, ge=0, le=MAX_OFFSET),
+    since: datetime | None = Query(default=None, description="Only expenses on or after this date"),
+    until: datetime | None = Query(default=None, description="Only expenses before this date"),
+    category_id: int | None = Query(default=None),
+    q: str | None = Query(default=None, max_length=100, description="Case-insensitive match on commerce"),
 ) -> list[ExpenseRead]:
     """Get expenses for the current user, most recent first."""
-    user_id = require_user_id(current_user)
+    user_id = principal.user_id
+    filters = _transaction_filters(
+        DBExpense, DBExpense.commerce, since=since, until=until, category_id=category_id, q=q
+    )
     expenses = session.exec(
         select(DBExpense, Category)
         .join(Category, DBExpense.category_id == Category.id)
-        .where(DBExpense.user_id == user_id)
-        .order_by(DBExpense.date.desc())
+        .where(DBExpense.user_id == user_id, col(DBExpense.deleted_at).is_(None), *filters)
+        .order_by(col(DBExpense.date).desc(), col(DBExpense.id).desc())
         .limit(limit)
         .offset(offset)
     ).all()
@@ -544,63 +795,139 @@ def get_expenses(
     return [serialize_expense(expense, category, name_overrides) for expense, category in expenses]
 
 
+@app.get("/expenses/{id}", response_model=ExpenseRead)
+def get_expense(
+    id: int, principal: Principal = Depends(require_read), session: Session = Depends(get_session)
+) -> ExpenseRead:
+    return _read_expense(session, principal.user_id, _get_expense(session, principal.user_id, id))
+
+
 @app.post("/expenses", response_model=ExpenseRead, status_code=status.HTTP_201_CREATED)
 def create_expense(
+    request: Request,
     expense_data: ExpenseCreate,
-    current_user: User = Depends(get_current_user),
+    principal: Principal = Depends(require_write),
     session: Session = Depends(get_session),
 ) -> ExpenseRead:
     """Create a new expense for the current user."""
-    user_id = require_user_id(current_user)
-    category = get_visible_category(session, expense_data.category_id, user_id)
-    if category is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Category not found")
-    if category.id is None:
-        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Category is invalid")
+    user_id = principal.user_id
+    category = _require_category(session, expense_data.category_id, user_id)
 
     new_expense = DBExpense(
         user_id=user_id,
         commerce=expense_data.commerce,
         amount=expense_data.amount,
         currency=expense_data.currency,
-        category_id=category.id,
+        category_id=category.id,  # type: ignore[arg-type]
         date=expense_data.date if expense_data.date else datetime.now(UTC),
         description=expense_data.description,
     )
     session.add(new_expense)
+    session.flush()
+    session.refresh(new_expense)  # snapshot what the DB stored, not what was sent
+    result = _read_expense(session, user_id, new_expense)
+    audit_write(
+        session, principal, request, action="expense.create", entity_type="expense", entity_id=new_expense.id,
+        after=result,
+    )
     session.commit()
-    session.refresh(new_expense)
-    return serialize_expense(new_expense, category, get_category_name_overrides(session, user_id))
+    return result
+
+
+@app.patch("/expenses/{id}", response_model=ExpenseRead)
+def update_expense(
+    request: Request,
+    id: int,
+    expense_data: ExpenseUpdate,
+    principal: Principal = Depends(require_write),
+    session: Session = Depends(get_session),
+) -> ExpenseRead:
+    """Partially update an expense: only the fields sent change."""
+    user_id = principal.user_id
+    expense = _get_expense(session, user_id, id)
+    before = _read_expense(session, user_id, expense)
+    changes = expense_data.model_dump(exclude_unset=True)
+    if changes.get("category_id") is not None:
+        _require_category(session, changes["category_id"], user_id)
+    for key, value in changes.items():
+        if value is None and key != "description":
+            raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=f"'{key}' cannot be null")
+        setattr(expense, key, value)
+    session.add(expense)
+    session.flush()
+    session.refresh(expense)
+    result = _read_expense(session, user_id, expense)
+    audit_write(
+        session, principal, request, action="expense.update", entity_type="expense", entity_id=id,
+        before=before, after=result,
+    )
+    session.commit()
+    return result
 
 
 @app.delete("/expenses/{id}")
 def delete_expense(
-    id: int, current_user: User = Depends(get_current_user), session: Session = Depends(get_session)
+    request: Request,
+    id: int,
+    principal: Principal = Depends(require_write),
+    session: Session = Depends(get_session),
 ) -> JSONResponse:
-    """Get all expenses for the current user."""
-    user_id = require_user_id(current_user)
-    expense = session.exec(select(DBExpense).where(DBExpense.user_id == user_id, DBExpense.id == id)).first()
-    if not expense:
-        raise HTTPException(detail=f"Expense not found: {id}", status_code=status.HTTP_404_NOT_FOUND)
-    session.delete(expense)
+    """Soft-delete an expense; it can be restored with POST /expenses/{id}/restore."""
+    user_id = principal.user_id
+    expense = _get_expense(session, user_id, id)
+    before = _read_expense(session, user_id, expense)
+    expense.deleted_at = datetime.now(UTC)
+    session.add(expense)
+    audit_write(
+        session, principal, request, action="expense.delete", entity_type="expense", entity_id=id, before=before
+    )
     session.commit()
     return JSONResponse(content={"msg": "OK"})
 
 
+@app.post("/expenses/{id}/restore", response_model=ExpenseRead)
+def restore_expense(
+    request: Request,
+    id: int,
+    principal: Principal = Depends(require_write),
+    session: Session = Depends(get_session),
+) -> ExpenseRead:
+    """Undo a soft delete."""
+    user_id = principal.user_id
+    expense = _get_expense(session, user_id, id, deleted=True)
+    expense.deleted_at = None
+    session.add(expense)
+    session.flush()
+    session.refresh(expense)
+    result = _read_expense(session, user_id, expense)
+    audit_write(
+        session, principal, request, action="expense.restore", entity_type="expense", entity_id=id, after=result
+    )
+    session.commit()
+    return result
+
+
 @app.get("/transferences", response_model=list[TransferenceRead])
 def get_transferences(
-    current_user: User = Depends(get_current_user),
+    principal: Principal = Depends(require_read),
     session: Session = Depends(get_session),
     limit: int = Query(default=100, ge=1, le=500),
-    offset: int = Query(default=0, ge=0),
+    offset: int = Query(default=0, ge=0, le=MAX_OFFSET),
+    since: datetime | None = Query(default=None, description="Only transferences on or after this date"),
+    until: datetime | None = Query(default=None, description="Only transferences before this date"),
+    category_id: int | None = Query(default=None),
+    q: str | None = Query(default=None, max_length=100, description="Case-insensitive match on recipient"),
 ) -> list[TransferenceRead]:
     """Get transferences for the current user, most recent first."""
-    user_id = require_user_id(current_user)
+    user_id = principal.user_id
+    filters = _transaction_filters(
+        DBTransference, DBTransference.recipient, since=since, until=until, category_id=category_id, q=q
+    )
     transferences = session.exec(
         select(DBTransference, Category)
         .join(Category, DBTransference.category_id == Category.id)
-        .where(DBTransference.user_id == user_id)
-        .order_by(DBTransference.date.desc())
+        .where(DBTransference.user_id == user_id, col(DBTransference.deleted_at).is_(None), *filters)
+        .order_by(col(DBTransference.date).desc(), col(DBTransference.id).desc())
         .limit(limit)
         .offset(offset)
     ).all()
@@ -611,20 +938,295 @@ def get_transferences(
     ]
 
 
+@app.get("/transferences/{id}", response_model=TransferenceRead)
+def get_transference(
+    id: int, principal: Principal = Depends(require_read), session: Session = Depends(get_session)
+) -> TransferenceRead:
+    return _read_transference(session, principal.user_id, _get_transference(session, principal.user_id, id))
+
+
+@app.post("/transferences", response_model=TransferenceRead, status_code=status.HTTP_201_CREATED)
+def create_transference(
+    request: Request,
+    transference_data: TransferenceCreate,
+    principal: Principal = Depends(require_write),
+    session: Session = Depends(get_session),
+) -> TransferenceRead:
+    """Record a transference by hand."""
+    user_id = principal.user_id
+    category = _require_category(session, transference_data.category_id, user_id)
+    transference = DBTransference(
+        user_id=user_id,
+        recipient=transference_data.recipient,
+        amount=transference_data.amount,
+        currency=transference_data.currency,
+        category_id=category.id,  # type: ignore[arg-type]
+        date=transference_data.date if transference_data.date else datetime.now(UTC),
+        description=transference_data.description,
+    )
+    session.add(transference)
+    session.flush()
+    session.refresh(transference)
+    result = _read_transference(session, user_id, transference)
+    audit_write(
+        session, principal, request, action="transference.create", entity_type="transference",
+        entity_id=transference.id, after=result,
+    )
+    session.commit()
+    return result
+
+
+@app.patch("/transferences/{id}", response_model=TransferenceRead)
+def update_transference(
+    request: Request,
+    id: int,
+    transference_data: TransferenceUpdate,
+    principal: Principal = Depends(require_write),
+    session: Session = Depends(get_session),
+) -> TransferenceRead:
+    """Partially update a transference: only the fields sent change."""
+    user_id = principal.user_id
+    transference = _get_transference(session, user_id, id)
+    before = _read_transference(session, user_id, transference)
+    changes = transference_data.model_dump(exclude_unset=True)
+    if changes.get("category_id") is not None:
+        _require_category(session, changes["category_id"], user_id)
+    for key, value in changes.items():
+        if value is None and key != "description":
+            raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=f"'{key}' cannot be null")
+        setattr(transference, key, value)
+    session.add(transference)
+    session.flush()
+    session.refresh(transference)
+    result = _read_transference(session, user_id, transference)
+    audit_write(
+        session, principal, request, action="transference.update", entity_type="transference", entity_id=id,
+        before=before, after=result,
+    )
+    session.commit()
+    return result
+
+
 @app.delete("/transferences/{id}")
 def delete_transference(
-    id: int, current_user: User = Depends(get_current_user), session: Session = Depends(get_session)
+    request: Request,
+    id: int,
+    principal: Principal = Depends(require_write),
+    session: Session = Depends(get_session),
 ) -> JSONResponse:
-    """Delete a transference for the current user."""
-    user_id = require_user_id(current_user)
-    transference = session.exec(
-        select(DBTransference).where(DBTransference.user_id == user_id, DBTransference.id == id)
-    ).first()
-    if not transference:
-        raise HTTPException(detail=f"Transference not found: {id}", status_code=status.HTTP_404_NOT_FOUND)
-    session.delete(transference)
+    """Soft-delete a transference; restore it with POST /transferences/{id}/restore."""
+    user_id = principal.user_id
+    transference = _get_transference(session, user_id, id)
+    before = _read_transference(session, user_id, transference)
+    transference.deleted_at = datetime.now(UTC)
+    session.add(transference)
+    audit_write(
+        session, principal, request, action="transference.delete", entity_type="transference", entity_id=id,
+        before=before,
+    )
     session.commit()
     return JSONResponse(content={"msg": "OK"})
+
+
+@app.post("/transferences/{id}/restore", response_model=TransferenceRead)
+def restore_transference(
+    request: Request,
+    id: int,
+    principal: Principal = Depends(require_write),
+    session: Session = Depends(get_session),
+) -> TransferenceRead:
+    """Undo a soft delete."""
+    user_id = principal.user_id
+    transference = _get_transference(session, user_id, id, deleted=True)
+    transference.deleted_at = None
+    session.add(transference)
+    session.flush()
+    session.refresh(transference)
+    result = _read_transference(session, user_id, transference)
+    audit_write(
+        session, principal, request, action="transference.restore", entity_type="transference", entity_id=id,
+        after=result,
+    )
+    session.commit()
+    return result
+
+
+@app.get("/summary")
+def get_summary(
+    principal: Principal = Depends(require_read),
+    session: Session = Depends(get_session),
+    since: datetime | None = Query(default=None),
+    until: datetime | None = Query(default=None),
+) -> JSONResponse:
+    """Totals per category and currency over a date range, for expenses and transferences."""
+    user_id = principal.user_id
+    name_overrides = get_category_name_overrides(session, user_id)
+
+    def totals(model: type[DBExpense] | type[DBTransference], text_column) -> list[dict[str, object]]:  # noqa: ANN001
+        filters = _transaction_filters(model, text_column, since=since, until=until)
+        rows = session.exec(
+            select(Category, model.currency, func.sum(model.amount), func.count())
+            .join(Category, model.category_id == Category.id)
+            .where(model.user_id == user_id, col(model.deleted_at).is_(None), *filters)
+            .group_by(Category.id, model.currency)
+            .order_by(func.sum(model.amount).desc())
+        ).all()
+        return [
+            {
+                "category_id": category.id,
+                "category_slug": category.slug,
+                "category_name": category_display_name(category, name_overrides),
+                "currency": currency.value if hasattr(currency, "value") else str(currency).lower(),
+                "total": float(total or 0),
+                "count": int(count),
+            }
+            for category, currency, total, count in rows
+        ]
+
+    return JSONResponse(
+        content={
+            "since": since.isoformat() if since else None,
+            "until": until.isoformat() if until else None,
+            "expenses": totals(DBExpense, DBExpense.commerce),
+            "transferences": totals(DBTransference, DBTransference.recipient),
+        }
+    )
+
+
+# --- Audit log and API keys -------------------------------------------------
+
+
+@app.get("/audit", response_model=list[AuditLogRead])
+def get_audit_log(
+    principal: Principal = Depends(require_read),
+    session: Session = Depends(get_session),
+    limit: int = Query(default=50, ge=1, le=500),
+    offset: int = Query(default=0, ge=0, le=MAX_OFFSET),
+    action: str | None = Query(default=None, description="e.g. expense.update"),
+    entity_type: str | None = Query(default=None, description="expense, transference, category, api_key, user"),
+    entity_id: int | None = Query(default=None),
+    api_key_id: int | None = Query(default=None),
+) -> list[AuditLogRead]:
+    """The user's audit trail, newest first. Read-only: there is no way to edit it."""
+    entries = audit.list_entries(
+        session,
+        principal.user_id,
+        limit=limit,
+        offset=offset,
+        action=action,
+        entity_type=entity_type,
+        entity_id=entity_id,
+        api_key_id=api_key_id,
+    )
+    # Keys (and the agents behind them) do not get browsing IPs and user agents.
+    include_client = principal.api_key is None
+    return [audit.to_read(entry, include_client=include_client) for entry in entries]
+
+
+MAX_ACTIVE_API_KEYS = 20
+
+
+def serialize_api_key(api_key: ApiKey) -> ApiKeyRead:
+    assert api_key.id is not None
+    return ApiKeyRead(
+        id=api_key.id,
+        name=api_key.name,
+        prefix=api_key.prefix,
+        scopes=sorted(api_key.scope_set()),
+        created_at=api_key.created_at,
+        last_used_at=api_key.last_used_at,
+        expires_at=api_key.expires_at,
+        revoked_at=api_key.revoked_at,
+    )
+
+
+@app.get("/api-keys", response_model=list[ApiKeyRead])
+def list_api_keys(
+    principal: Principal = Depends(require_session),
+    session: Session = Depends(get_session),
+) -> list[ApiKeyRead]:
+    keys = session.exec(
+        select(ApiKey).where(ApiKey.user_id == principal.user_id).order_by(col(ApiKey.created_at).desc())
+    ).all()
+    return [serialize_api_key(key) for key in keys]
+
+
+@app.post("/api-keys", response_model=ApiKeyCreated, status_code=status.HTTP_201_CREATED)
+def create_api_key(
+    request: Request,
+    key_data: ApiKeyCreate,
+    principal: Principal = Depends(require_session),
+    session: Session = Depends(get_session),
+) -> ApiKeyCreated:
+    """Mint a key. The full key is in this response only; it is never shown again."""
+    name = key_data.name.strip()
+    if not name:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail="Name is required")
+    scopes = set(key_data.scopes)
+    if not scopes or not scopes <= VALID_SCOPES:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=f"Scopes must be a non-empty subset of {sorted(VALID_SCOPES)}",
+        )
+    # Writing without reading is not useful and makes the audit harder to follow.
+    scopes.add(SCOPE_READ)
+
+    now = datetime.now(UTC)
+    active = session.exec(
+        select(func.count()).select_from(ApiKey).where(
+            ApiKey.user_id == principal.user_id,
+            col(ApiKey.revoked_at).is_(None),
+            or_(col(ApiKey.expires_at).is_(None), col(ApiKey.expires_at) > now),
+        )
+    ).one()
+    if active >= MAX_ACTIVE_API_KEYS:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT, detail=f"At most {MAX_ACTIVE_API_KEYS} active keys; revoke one first"
+        )
+
+    generated = generate_api_key()
+    api_key = ApiKey(
+        user_id=principal.user_id,
+        name=name,
+        prefix=generated.prefix,
+        key_hash=generated.key_hash,
+        scopes=" ".join(sorted(scopes)),
+        created_at=now,
+        expires_at=now + timedelta(days=key_data.expires_in_days) if key_data.expires_in_days else None,
+    )
+    session.add(api_key)
+    session.flush()
+    read = serialize_api_key(api_key)
+    audit_write(
+        session, principal, request, action="api_key.create", entity_type="api_key", entity_id=api_key.id, after=read
+    )
+    session.commit()
+    return ApiKeyCreated(**read.model_dump(), key=generated.key)
+
+
+@app.delete("/api-keys/{key_id}", response_model=ApiKeyRead)
+def revoke_api_key(
+    request: Request,
+    key_id: int,
+    principal: Principal = Depends(require_session),
+    session: Session = Depends(get_session),
+) -> ApiKeyRead:
+    """Revoke a key. The row is kept so audit entries still point at it."""
+    api_key = session.exec(select(ApiKey).where(ApiKey.id == key_id, ApiKey.user_id == principal.user_id)).first()
+    if api_key is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="API key not found")
+    if api_key.revoked_at is None:
+        before = serialize_api_key(api_key)
+        api_key.revoked_at = datetime.now(UTC)
+        session.add(api_key)
+        session.flush()
+        audit_write(
+            session, principal, request, action="api_key.revoke", entity_type="api_key", entity_id=key_id,
+            before=before, after=serialize_api_key(api_key),
+        )
+        session.commit()
+        session.refresh(api_key)
+    return serialize_api_key(api_key)
 
 
 @app.get("/google-authorize")

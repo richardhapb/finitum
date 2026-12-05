@@ -17,6 +17,7 @@ from sqlalchemy.pool import StaticPool
 from sqlmodel import Session, SQLModel, create_engine, select
 
 from api import server
+from db.models import AuditLog
 from db.models import Expense as DbExpense
 from db.models import Transference as DbTransference
 from db.models import User
@@ -137,6 +138,10 @@ def test_ingest_purchase_persists_expense(client, engine):
         assert len(expenses) == 1
         assert expenses[0].user_id == user.id
         assert expenses[0].commerce == "STA ISABEL JM CAR"
+        # Ingested transactions are audited too, in the same commit.
+        [entry] = session.exec(select(AuditLog)).all()
+        assert (entry.actor_type, entry.action, entry.entity_id) == ("ingest", "expense.create", expenses[0].id)
+        assert entry.user_id == user.id
 
 
 def test_ingest_transference_persists(client, engine):
@@ -152,7 +157,9 @@ def test_ingest_transference_persists(client, engine):
     assert response.status_code == 200
     assert response.json()["status"] == "saved"
     with Session(engine) as session:
-        assert len(session.exec(select(DbTransference)).all()) == 1
+        [transference] = session.exec(select(DbTransference)).all()
+        [entry] = session.exec(select(AuditLog)).all()
+        assert (entry.actor_type, entry.action, entry.entity_id) == ("ingest", "transference.create", transference.id)
 
 
 def test_ingest_bad_signature_rejected(client, engine):
