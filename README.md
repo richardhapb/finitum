@@ -106,7 +106,7 @@ See [plans/](plans/) for the detailed phase documents.
 
 Contributions are very welcome -- bank parsers most of all. Start with [CONTRIBUTING.md](CONTRIBUTING.md). Please also read the [Code of Conduct](CODE_OF_CONDUCT.md). Security issues: see [SECURITY.md](SECURITY.md).
 
-Deployment/CI notes for operators of the reference instance are in [docs/deployment.md](docs/deployment.md).
+Deployment/CI notes for operators of the reference instance are in [docs/deployment.md](docs/deployment.md). Scripted and agent access (API keys, audit log) is in [docs/api.md](docs/api.md).
 
 ## Acknowledgements
 

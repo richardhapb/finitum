@@ -2,6 +2,7 @@ import { useState } from "react";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { Link } from "react-router";
 import { Navbar } from "../components/layout/Navbar";
+import { ApiKeysPanel } from "../components/settings/ApiKeysPanel";
 import { authApi, banksApi, ingestApi } from "../lib/api";
 
 export default function ProfilePage() {
@@ -220,6 +221,8 @@ export default function ProfilePage() {
             </Link>
           </div>
         </div>
+
+        <ApiKeysPanel />
 
         {/* Google Sign-in Status */}
         <div className="bg-gray-800 rounded-lg p-6 mb-6">

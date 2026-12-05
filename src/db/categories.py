@@ -3,7 +3,7 @@ from __future__ import annotations
 import unicodedata
 from dataclasses import dataclass, field
 
-from sqlmodel import Session, select
+from sqlmodel import Session, col, select
 
 from category_catalog import GENERAL_CATEGORY_SLUG, get_builtin_category_definitions, slugify_category_name
 from db.models import (
@@ -301,29 +301,43 @@ def resolve_category_for_user_text(session: Session, user_id: int, text: str, fa
     return get_global_category_by_slug(session, fallback_slug)
 
 
-def recategorize_transactions(session: Session, user_id: int) -> dict[str, int]:
+def recategorize_transactions(
+    session: Session, user_id: int, changes: list[dict[str, object]] | None = None
+) -> dict[str, int]:
     """Re-apply the user's keywords to their stored expenses and transferences.
 
     Only rows whose text matches a keyword move; anything unmatched keeps the
     category it has, so manual assignments are never wiped by a backfill.
+    Soft-deleted rows are left alone. When ``changes`` is given, one entry per
+    moved row is appended to it (for the audit log).
     """
     sync_builtin_categories(session)
     categories, patterns_by_category_id = _visible_categories_with_patterns(session, user_id)
 
     expenses_updated = 0
-    for expense in session.exec(select(Expense).where(Expense.user_id == user_id)).all():
+    expenses = session.exec(select(Expense).where(Expense.user_id == user_id, col(Expense.deleted_at).is_(None)))
+    for expense in expenses.all():
         match = _match_category_for_text(expense.commerce, user_id, categories, patterns_by_category_id)
         if match is None or match.id is None or match.id == expense.category_id:
             continue
+        if changes is not None:
+            changes.append({"type": "expense", "id": expense.id, "from": expense.category_id, "to": match.id})
         expense.category_id = match.id
         session.add(expense)
         expenses_updated += 1
 
     transferences_updated = 0
-    for transference in session.exec(select(Transference).where(Transference.user_id == user_id)).all():
+    transferences = session.exec(
+        select(Transference).where(Transference.user_id == user_id, col(Transference.deleted_at).is_(None))
+    )
+    for transference in transferences.all():
         match = _match_category_for_text(transference.recipient, user_id, categories, patterns_by_category_id)
         if match is None or match.id is None or match.id == transference.category_id:
             continue
+        if changes is not None:
+            changes.append(
+                {"type": "transference", "id": transference.id, "from": transference.category_id, "to": match.id}
+            )
         transference.category_id = match.id
         session.add(transference)
         transferences_updated += 1

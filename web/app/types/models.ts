@@ -133,3 +133,43 @@ export interface EmailScanResponse {
   msg: string;
   task_id: string;
 }
+
+// API keys
+export type ApiKeyScope = "read" | "write";
+
+export interface ApiKey {
+  id: number;
+  name: string;
+  prefix: string;
+  scopes: ApiKeyScope[];
+  created_at: string;
+  last_used_at: string | null;
+  expires_at: string | null;
+  revoked_at: string | null;
+}
+
+export interface ApiKeyCreated extends ApiKey {
+  // Shown once, at creation.
+  key: string;
+}
+
+export interface CreateApiKeyRequest {
+  name: string;
+  scopes: ApiKeyScope[];
+  expires_in_days?: number | null;
+}
+
+// Audit log
+export interface AuditEntry {
+  id: number;
+  created_at: string;
+  actor_type: "session" | "api_key";
+  api_key_id: number | null;
+  action: string;
+  entity_type: string;
+  entity_id: number | null;
+  before: unknown;
+  after: unknown;
+  ip: string | null;
+  user_agent: string | null;
+}

@@ -1,5 +1,9 @@
 import type {
+  ApiKey,
+  ApiKeyCreated,
+  AuditEntry,
   Bank,
+  CreateApiKeyRequest,
   Category,
   CreateCategoryRequest,
   CreateExpenseRequest,
@@ -162,6 +166,31 @@ export const ingestApi = {
 
   getConfirmation: async (): Promise<IngestConfirmationResponse> => {
     const response = await api.get<IngestConfirmationResponse>("/ingest/confirmation");
+    return response.data;
+  },
+};
+
+// API keys (browser session only) and the audit log
+export const apiKeysApi = {
+  list: async (): Promise<ApiKey[]> => {
+    const response = await api.get<ApiKey[]>("/api-keys");
+    return response.data;
+  },
+
+  create: async (payload: CreateApiKeyRequest): Promise<ApiKeyCreated> => {
+    const response = await api.post<ApiKeyCreated>("/api-keys", payload);
+    return response.data;
+  },
+
+  revoke: async (id: number): Promise<ApiKey> => {
+    const response = await api.delete<ApiKey>(`/api-keys/${id}`);
+    return response.data;
+  },
+};
+
+export const auditApi = {
+  list: async (limit = 20): Promise<AuditEntry[]> => {
+    const response = await api.get<AuditEntry[]>("/audit", { params: { limit } });
     return response.data;
   },
 };
