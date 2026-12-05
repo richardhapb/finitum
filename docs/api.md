@@ -86,6 +86,11 @@ Cloudflare). It is honored only when the peer is in `TRUSTED_PROXY_CIDRS`
 proxy must overwrite that header on every request, otherwise clients can
 choose the logged address. Off by default.
 
+`peer_ip` is what the ASGI server reports. Granian (used by the compose files)
+reports the real socket peer; uvicorn rewrites it from `X-Forwarded-For` when
+the peer is 127.0.0.1 unless started with `--no-proxy-headers`, so use that
+flag if you run uvicorn behind a local proxy.
+
 ## MCP server
 
 [finitum-mcp](https://github.com/richardhapb/finitum-mcp) exposes these

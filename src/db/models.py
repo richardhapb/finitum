@@ -9,6 +9,7 @@ from utils.logger import get_logger
 
 from pydantic import EmailStr, field_validator
 from pydantic import Field as PydField
+from pydantic import StringConstraints
 from sqlmodel import Field, Relationship, SQLModel, select, or_, Text, Column
 from parsers.base import Currency
 
@@ -226,7 +227,7 @@ MAX_PATTERNS = 200
 MAX_PATTERN_LENGTH = 100
 
 Amount = Annotated[float, PydField(gt=0, le=MAX_AMOUNT, allow_inf_nan=False)]
-Name = Annotated[str, PydField(min_length=1, max_length=MAX_NAME_LENGTH)]
+Name = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=MAX_NAME_LENGTH)]
 Description = Annotated[str, PydField(max_length=MAX_DESCRIPTION_LENGTH)]
 Pattern = Annotated[str, PydField(max_length=MAX_PATTERN_LENGTH)]
 Patterns = Annotated[list[Pattern], PydField(max_length=MAX_PATTERNS)]

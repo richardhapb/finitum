@@ -492,6 +492,15 @@ def test_oversized_inputs_are_rejected(engine, owner):
     assert browser.post("/categories", json={"name": "Long", "patterns": ["p" * 101]}).status_code == 422
 
 
+def test_blank_names_are_rejected(engine, owner):
+    _, browser = owner
+    general = category_id(engine, "general")
+    assert browser.post("/expenses", json={"commerce": "   ", "amount": 1, "category_id": general}).status_code == 422
+    assert browser.post("/categories", json={"name": "  "}).status_code == 422
+    created = browser.post("/expenses", json={"commerce": "  Cafe  ", "amount": 1, "category_id": general}).json()
+    assert created["commerce"] == "Cafe"
+
+
 def test_huge_offsets_are_rejected_not_500(owner):
     _, browser = owner
     for path in ("/expenses", "/transferences", "/audit"):
